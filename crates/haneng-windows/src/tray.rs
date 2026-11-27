@@ -1,4 +1,4 @@
-//! 시스템 트레이 UI — 전체 활성화 / 자동 교정 토글과 종료.
+//! 시스템 트레이 UI — 배지 표시 토글, 설정 창 열기, 종료.
 //!
 //! tray-icon은 이 스레드에 숨은 창을 만들고, 메뉴 이벤트는 우리
 //! GetMessageW/DispatchMessageW 루프가 그 창의 메시지를 처리할 때 같은
@@ -74,7 +74,12 @@ pub fn install(enabled: &'static AtomicBool) -> TrayIcon {
         } else if event.id == ids.1 {
             open_settings();
         } else if event.id == ids.2 {
-            std::process::exit(0);
+            // process::exit은 소멸자를 건너뛰어 TrayIcon의 Drop(NIM_DELETE)이
+            // 돌지 않는다 → 종료 뒤에도 트레이에 유령 아이콘이 남는다(마우스를
+            // 올려야 사라짐). 메시지 루프를 정상 종료시켜 run()이 반환하며
+            // 트레이 아이콘이 drop되게 한다. 이 핸들러는 메시지 루프 스레드에서
+            // 호출되므로 WM_QUIT이 그 루프에 도착한다.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
         }
     }));
 

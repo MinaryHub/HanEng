@@ -1,8 +1,8 @@
 //! haneng-settings — 설정 창 (eframe/egui).
 //!
 //! 한/영 상태 표시기의 `config.txt`를 편집하고 업데이트를 확인·설치한다.
-//! 데몬은 시작 시에만 설정을 읽으므로, 저장 후 데몬을 재시작해야 적용된다.
-//! 실시간 배지 토글은 데몬 트레이 메뉴가 담당한다.
+//! 데몬은 불투명도·애니메이션은 실행 중에 다시 읽고, 나머지는 시작 시에만
+//! 읽는다. 실시간 배지 토글은 데몬 트레이 메뉴가 담당한다.
 //!
 //! egui 기본 폰트에는 한글이 없어 OS 시스템 폰트를 찾아 싣는다.
 
@@ -153,10 +153,10 @@ impl SettingsApp {
         let result = config::save_config(&self.config);
         self.status = match result {
             Ok(()) => {
-                // Windows 데몬은 불투명도를 실행 중 다시 읽어 반영한다(재시작 불필요).
-                // 나머지 설정과 다른 OS는 아직 재시작이 필요하다.
+                // Windows 데몬은 불투명도·애니메이션을 실행 중 다시 읽어 반영한다
+                // (재시작 불필요). 나머지 설정은 데몬 재시작 시 적용된다.
                 let note = if cfg!(target_os = "windows") {
-                    "불투명도는 곧 반영되고, 나머지는 데몬 재시작 시 적용됩니다."
+                    "불투명도·반짝임은 곧 반영되고, 나머지는 데몬 재시작 시 적용됩니다."
                 } else {
                     "데몬을 재시작하면 적용됩니다."
                 };
@@ -176,7 +176,7 @@ impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         {
             ui.heading("haneng — 한/영 상태 표시기");
-            ui.small("입력창 위에 마우스를 올리면 현재 한/영 모드를 표시합니다.");
+            ui.small("입력 중인 카렛 옆에 현재 한/영 모드를 표시합니다.");
             ui.add_space(12.0);
 
             ui.checkbox(&mut self.show_badge, "한/영 배지 표시 (시작 기본값)");

@@ -213,12 +213,9 @@ unsafe fn monitor_bounds(x: i32, y: i32) -> (i32, i32, i32, i32) {
     }
 }
 
-/// 배지 창을 **카렛 바로 위**(넘치면 아래)로 옮긴다. 카렛을 못 읽으면
-/// `false`(호출자가 숨긴다) — 마우스 위치에는 표시하지 않는다.
-unsafe fn place_badge(hwnd: HWND) -> bool {
-    let Some((left, top, bottom)) = crate::ime::caret_screen_rect() else {
-        return false;
-    };
+/// 배지 창을 카렛 `(left, top, bottom)`의 **바로 위**(넘치면 아래)로 옮긴다.
+/// 카렛을 못 읽은 경우는 호출자가 숨긴다 — 마우스 위치에는 표시하지 않는다.
+unsafe fn place_badge(hwnd: HWND, (left, top, bottom): (i32, i32, i32)) {
     // 카렛이 있는 모니터 경계 안에서만 위치를 잡는다 (멀티 모니터: 음수
     // 좌표의 보조 모니터에서도 카렛을 따라가도록 0이 아니라 모니터로 클램프).
     let (mon_left, mon_top, mon_right, mon_bottom) = monitor_bounds(left, top);
@@ -233,9 +230,13 @@ unsafe fn place_badge(hwnd: HWND) -> bool {
     // 위치가 그대로고 이미 보이는 중이면 SetWindowPos 생략 (카렛이 멈춰 있을 때
     // 매 틱 창 이동 호출을 없앤다). 숨김→표시 전환 땐 반드시 호출해야 하므로
     // VISIBLE도 함께 확인한다.
-    let same_pos = LAST_X.swap(x, Ordering::Relaxed) == x && LAST_Y.swap(y, Ordering::Relaxed) == y;
-    if same_pos && VISIBLE.load(Ordering::Relaxed) {
-        return true;
+    // 두 swap을 `&&`로 묶으면 x가 바뀐 틱에 LAST_Y가 갱신되지 않아(단락 평가),
+    // 이후 y만 원래 값으로 돌아오면 "같은 위치"로 오판해 배지가 엉뚱한 줄에
+    // 남는다(예: Enter 후 ↑). 반드시 둘 다 갱신한다.
+    let same_x = LAST_X.swap(x, Ordering::Relaxed) == x;
+    let same_y = LAST_Y.swap(y, Ordering::Relaxed) == y;
+    if same_x && same_y && VISIBLE.load(Ordering::Relaxed) {
+        return;
     }
     SetWindowPos(
         hwnd,
@@ -246,7 +247,6 @@ unsafe fn place_badge(hwnd: HWND) -> bool {
         0,
         SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
-    true
 }
 
 /// 설정에서 불투명도를 다시 읽어 바뀌었으면 layered 알파를 갱신한다.
@@ -304,16 +304,23 @@ unsafe extern "system" fn wnd_proc(
         if !VISIBLE.load(Ordering::Relaxed) && tick % 2 == 1 {
             return 0;
         }
-        refresh_mode(hwnd);
-        if place_badge(hwnd) {
-            if !VISIBLE.swap(true, Ordering::Relaxed) {
-                InvalidateRect(hwnd, std::ptr::null(), 1);
-                // 새로 나타났다 — 시선을 끄는 펄스를 재생한다.
-                start_pulse(hwnd);
+        // 카렛을 먼저 확인하고, 배지를 띄울 때만 IME 모드를 질의한다 — 카렛이
+        // 없는 동안(대부분의 시간) 크로스 프로세스 SendMessageTimeout(최대
+        // 50ms 블로킹)을 매번 보낼 이유가 없다. 숨김 동안 MODE가 낡아도 다시
+        // 뜨기 직전에 갱신되므로 표시에는 영향이 없다.
+        match crate::ime::caret_screen_rect() {
+            Some(caret) => {
+                refresh_mode(hwnd);
+                place_badge(hwnd, caret);
+                if !VISIBLE.swap(true, Ordering::Relaxed) {
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                    // 새로 나타났다 — 시선을 끄는 펄스를 재생한다.
+                    start_pulse(hwnd);
+                }
             }
-        } else {
-            hide(hwnd);
+            None => hide(hwnd),
         }
+        crate::debug::end_tick();
         return 0;
     }
     if msg == WM_TIMER && wparam == ANIM_TIMER_ID {

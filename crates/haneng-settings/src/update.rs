@@ -7,9 +7,10 @@
 //! - 설치(Windows): 최신 MSI를 내려받아 데몬을 종료하고 msiexec 실행 —
 //!   MSI가 업그레이드 후 데몬을 다시 띄운다. 설정 앱 자신도 교체 대상이라
 //!   msiexec을 띄우고 즉시 종료한다.
-//! - 설치(macOS/Linux): 릴리스 페이지를 브라우저로 연다.
+//! - 설치(그 밖의 OS — 개발용 빌드): 릴리스 페이지를 브라우저로 연다.
 
-pub const REPO: &str = "knoxxr/haneng";
+/// 릴리스가 실제로 게시되는 저장소(release.yml이 태그를 받아 올리는 곳).
+pub const REPO: &str = "MinaryHub/HanEng";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 타임아웃과 TLS 프로바이더를 명시한 에이전트.
@@ -108,14 +109,24 @@ pub fn install(tag: &str) -> Result<(), String> {
     let msi = std::env::temp_dir().join("haneng-update.msi");
     std::fs::write(&msi, &bytes).map_err(|e| format!("임시 파일 쓰기 실패: {e}"))?;
 
-    // 실행 중인 데몬을 먼저 종료해야 MSI가 파일을 교체할 수 있다.
-    let _ = std::process::Command::new("taskkill")
-        .args(["/IM", "hanengw.exe", "/F"])
-        .status();
+    // 설치 프로그램부터 띄운다 — 실행에 실패하면 데몬은 살려 둔 채 오류로
+    // 돌아온다(예전엔 데몬을 먼저 죽여, 실패 시 다음 로그인까지 배지가 없었다).
+    // msiexec은 UAC 확인을 거쳐 파일 교체 단계에 이르기까지 수 초가 걸리므로
+    // 그 사이에 데몬을 종료하면 충분하다.
     std::process::Command::new("msiexec")
         .args(["/i", &msi.to_string_lossy(), "/passive"])
         .spawn()
         .map_err(|e| format!("설치 실행 실패: {e}"))?;
+    // 실행 중인 데몬을 종료해야 MSI가 파일을 교체할 수 있다. taskkill은 콘솔
+    // 프로그램이라 GUI 앱에서 그냥 띄우면 검은 창이 번쩍인다 → CREATE_NO_WINDOW.
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/IM", "hanengw.exe", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
     // 설정 앱 자신도 교체되므로 즉시 종료 — 설치가 끝나면 MSI가 데몬을 띄운다.
     std::process::exit(0);
 }

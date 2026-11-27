@@ -29,21 +29,48 @@ fn log_path() -> Option<PathBuf> {
     haneng_core::config::config_dir().map(|dir| dir.join("debug.log"))
 }
 
-/// 진단 한 줄. 직전과 **같은 내용이면 건너뛴다** — 폴링이 초당 6~7회라
-/// 상태가 그대로일 때 같은 줄이 파일을 채우는 것을 막는다.
+/// 이번 폴링 틱에 쌓인 줄들.
+static CURRENT: Mutex<String> = Mutex::new(String::new());
+/// 직전에 파일에 쓴 틱의 내용 — 같으면 건너뛴다.
+static LAST: Mutex<String> = Mutex::new(String::new());
+
+/// 진단 한 줄을 이번 틱 버퍼에 쌓는다. 실제 기록은 [`end_tick`]에서.
 pub fn log(msg: &str) {
     if !enabled() {
         return;
     }
-    static LAST: Mutex<String> = Mutex::new(String::new());
-    let Ok(mut last) = LAST.lock() else { return };
-    if *last == msg {
+    if let Ok(mut cur) = CURRENT.lock() {
+        cur.push_str(msg);
+        cur.push('\n');
+    }
+}
+
+/// 폴링 틱 하나를 마감한다: 이번 틱의 줄 묶음이 **직전 틱과 같으면 건너뛴다.**
+///
+/// 줄 단위로 직전 줄과 비교하면, 한 틱에 여러 줄을 남기는 경로(UIA 폴백:
+/// "win32 카렛 없음" → "UIA: …" → "표시(UIA 폴백)…")에서 줄이 번갈아 나와
+/// 중복 제거가 전혀 안 된다 — 초당 20줄 가까이 쌓여 금세 1MB 상한에 닿는다.
+/// 그래서 틱 전체를 한 단위로 비교한다.
+pub fn end_tick() {
+    if !enabled() {
         return;
     }
-    last.clear();
-    last.push_str(msg);
-    drop(last);
+    let tick = match CURRENT.lock() {
+        Ok(mut cur) => std::mem::take(&mut *cur),
+        Err(_) => return,
+    };
+    if tick.is_empty() {
+        return;
+    }
+    let Ok(mut last) = LAST.lock() else { return };
+    if *last == tick {
+        return;
+    }
+    write_lines(&tick);
+    *last = tick;
+}
 
+fn write_lines(lines: &str) {
     let Some(path) = log_path() else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -63,9 +90,16 @@ pub fn log(msg: &str) {
         GetLocalTime(&mut t);
         t
     };
-    let _ = writeln!(
-        file,
-        "{:02}:{:02}:{:02}.{:03} {msg}",
+    let stamp = format!(
+        "{:02}:{:02}:{:02}.{:03}",
         t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
     );
+    let mut out = String::with_capacity(lines.len() + 16 * 4);
+    for line in lines.lines() {
+        out.push_str(&stamp);
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    let _ = file.write_all(out.as_bytes());
 }

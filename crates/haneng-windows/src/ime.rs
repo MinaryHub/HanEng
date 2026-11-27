@@ -18,10 +18,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const IMC_GETOPENSTATUS: usize = 0x0005;
 
 /// 포커스 컨트롤의 IME 열림 상태를 질의한다. `None` = 응답 없음
-/// (IME 창이 없거나 타임아웃) — 호출자는 키 관찰 추적으로 폴백한다.
+/// (IME 창이 없거나 타임아웃) — 호출자는 마지막으로 알아낸 값으로 폴백한다.
 ///
 /// SendMessageW 대신 타임아웃 버전을 쓴다: 대상 프로세스가 멈춰 있으면
-/// 배지 갱신·변환 스레드까지 함께 멈추기 때문.
+/// 배지 갱신(메시지 루프)까지 함께 멈추기 때문.
 pub fn query_korean_mode() -> Option<bool> {
     unsafe {
         let foreground = GetForegroundWindow();
@@ -64,23 +64,28 @@ pub fn query_korean_mode() -> Option<bool> {
 /// 1) 표준 Win32 카렛(`GUITHREADINFO.rcCaret`)을 먼저 읽고 —
 ///    메모장·Win32/WinForms 대화상자 등에서 가장 빠르고 정확하다.
 /// 2) 그게 없으면(크롬·Electron·일부 UWP는 자체 카렛을 그려 `hwndCaret`이
-///    비어 있다) UI Automation TextPattern의 선택 영역 사각형으로 폴백한다
-///    (macOS 데몬이 AXSelectedTextRange/AXBoundsForRange로 읽는 것과 동형).
+///    비어 있다) UI Automation TextPattern의 선택 영역 사각형으로 폴백한다.
 pub fn caret_screen_rect() -> Option<(i32, i32, i32)> {
+    // 진단 문자열은 로그가 켜져 있을 때만 만든다(폴링마다 할당하지 않게).
+    let debug = crate::debug::enabled();
     if let Some(rect) = caret_via_win32() {
-        crate::debug::log(&format!(
-            "표시(win32 카렛): x={} top={} bottom={}",
-            rect.0, rect.1, rect.2
-        ));
+        if debug {
+            crate::debug::log(&format!(
+                "표시(win32 카렛): x={} top={} bottom={}",
+                rect.0, rect.1, rect.2
+            ));
+        }
         return Some(rect);
     }
     let rect = unsafe { caret_via_uia() };
-    match rect {
-        Some(r) => crate::debug::log(&format!(
-            "표시(UIA 폴백): x={} top={} bottom={}",
-            r.0, r.1, r.2
-        )),
-        None => crate::debug::log("숨김: 카렛을 못 읽음(win32·UIA 모두)"),
+    if debug {
+        match rect {
+            Some(r) => crate::debug::log(&format!(
+                "표시(UIA 폴백): x={} top={} bottom={}",
+                r.0, r.1, r.2
+            )),
+            None => crate::debug::log("숨김: 카렛을 못 읽음(win32·UIA 모두)"),
+        }
     }
     rect
 }
@@ -209,15 +214,62 @@ use windows::Win32::System::Ole::{
     SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationTextRange,
-    IUIAutomationValuePattern, TextUnit_Character, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+    IUIAutomationTextPattern, IUIAutomationTextRange, IUIAutomationValuePattern,
+    TextUnit_Character, UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_IsEnabledPropertyId, UIA_ProcessIdPropertyId, UIA_TextPatternId,
+    UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
 };
+
+/// UIA 크로스 프로세스 호출의 상한. 기본값(연결 2초·트랜잭션 20초)이면 응답
+/// 없는 앱 하나가 폴링 스레드 — 배지·트레이 메뉴가 도는 메시지 루프 — 를
+/// 최대 20초 멈춘다. 넘기면 그 틱은 실패(배지 숨김)로 끝나고 다음 틱에 재시도.
+const UIA_CONNECTION_TIMEOUT_MS: u32 = 1000;
+const UIA_TRANSACTION_TIMEOUT_MS: u32 = 500;
+
+/// UIA 클라이언트와, 판정에 필요한 속성·패턴을 **한 번의 왕복으로** 받아오는
+/// 캐시 요청. 속성마다 `Current*`로 물으면 틱마다 크로스 프로세스 호출이
+/// 8~9번 오가지만, 캐시 요청으로 포커스 요소를 받으면 1번이면 된다.
+struct Uia {
+    uia: IUIAutomation,
+    cache: IUIAutomationCacheRequest,
+}
 
 thread_local! {
     /// 폴링 스레드(메시지 루프)에서만 쓰는 UIA 인스턴스 — 최초 1회 생성 후 재사용.
     /// IUIAutomation은 Send/Sync가 아니므로 스레드 로컬에 둔다.
-    static UIA: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+    static UIA: RefCell<Option<Uia>> = const { RefCell::new(None) };
+}
+
+unsafe fn create_uia() -> Option<Uia> {
+    // 이 스레드는 메시지 루프(STA)다. 이미 초기화돼 있으면 실패를
+    // 무시한다 — COM만 살아 있으면 CoCreateInstance는 동작한다.
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    // 타임아웃 설정(IUIAutomation2)은 CUIAutomation8(Windows 8+)에서만 얻을 수
+    // 있다. 없으면 구 클래스로 폴백 — 기본 타임아웃으로 동작은 한다.
+    let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+        .ok()?;
+    if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+        let _ = uia2.SetConnectionTimeout(UIA_CONNECTION_TIMEOUT_MS);
+        let _ = uia2.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS);
+    }
+    let cache = uia.CreateCacheRequest().ok()?;
+    for prop in [
+        UIA_ProcessIdPropertyId,
+        UIA_HasKeyboardFocusPropertyId,
+        UIA_ControlTypePropertyId,
+        UIA_IsEnabledPropertyId,
+        UIA_AutomationIdPropertyId,
+        UIA_ValueIsReadOnlyPropertyId,
+    ] {
+        cache.AddProperty(prop).ok()?;
+    }
+    for pattern in [UIA_ValuePatternId, UIA_TextPatternId] {
+        cache.AddPattern(pattern).ok()?;
+    }
+    Some(Uia { uia, cache })
 }
 
 /// UI Automation으로 포커스 요소의 캐럿(선택 영역 시작) 사각형을 읽는다.
@@ -226,24 +278,19 @@ thread_local! {
 /// 등)에서는 각 단계가 자연스럽게 실패해 `None` → 배지를 숨긴다.
 ///
 /// 주의: 다른 프로세스에 대한 크로스 프로세스 COM 호출이라 대상이 바쁘면
-/// 잠깐 지연될 수 있다(Win32 카렛 질의처럼 타임아웃을 걸 API가 없다).
-/// 표준 카렛이 있는 앱은 위 `caret_via_win32`에서 이미 처리되므로, 이 경로는
-/// 카렛을 못 읽는 앱에서만 탄다.
+/// 잠깐 지연될 수 있다 — 상한은 `UIA_*_TIMEOUT_MS`. 표준 카렛이 있는 앱은
+/// 위 `caret_via_win32`에서 이미 처리되므로, 이 경로는 카렛을 못 읽는
+/// 앱에서만 탄다.
 unsafe fn caret_via_uia() -> Option<(i32, i32, i32)> {
     UIA.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
-            // 이 스레드는 메시지 루프(STA)다. 이미 초기화돼 있으면 실패를
-            // 무시한다 — COM만 살아 있으면 CoCreateInstance는 동작한다.
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
-                Ok(a) => *slot = Some(a),
-                Err(_) => return None,
-            }
+            *slot = Some(create_uia()?);
         }
-        let uia = slot.as_ref()?;
+        let Uia { uia, cache } = slot.as_ref()?;
 
-        let element = uia.GetFocusedElement().ok()?;
+        // 아래 판정에 쓰는 속성·패턴은 모두 이 한 번의 호출로 캐시된다.
+        let element = uia.GetFocusedElementBuildCache(cache).ok()?;
         // GetFocusedElement는 시스템 전역이라, 다른 앱으로 전환해도(예: 크롬에서
         // Alt+Tab) 직전 텍스트 필드를 계속 돌려준다 → 배지가 남는다. Win32 카렛
         // 경로는 포그라운드 기준이라 저절로 숨지만 이 폴백은 그렇지 않으므로,
@@ -255,7 +302,7 @@ unsafe fn caret_via_uia() -> Option<(i32, i32, i32)> {
         }
         let mut fg_pid: u32 = 0;
         GetWindowThreadProcessId(foreground, &mut fg_pid);
-        if element.CurrentProcessId().ok()? as u32 != fg_pid {
+        if element.CachedProcessId().ok()? as u32 != fg_pid {
             crate::debug::log("UIA: 포커스 요소가 포그라운드 앱이 아님 → 표시 안 함");
             return None;
         }
@@ -264,11 +311,11 @@ unsafe fn caret_via_uia() -> Option<(i32, i32, i32)> {
         if crate::debug::enabled() {
             crate::debug::log(&format!(
                 "UIA 포커스 요소: ctrl={} focus={:?} enabled={:?} 자동화ID={:?}",
-                element.CurrentControlType().map(|c| c.0).unwrap_or(-1),
-                element.CurrentHasKeyboardFocus().map(|b| b.as_bool()),
-                element.CurrentIsEnabled().map(|b| b.as_bool()),
+                element.CachedControlType().map(|c| c.0).unwrap_or(-1),
+                element.CachedHasKeyboardFocus().map(|b| b.as_bool()),
+                element.CachedIsEnabled().map(|b| b.as_bool()),
                 element
-                    .CurrentAutomationId()
+                    .CachedAutomationId()
                     .map(|s| s.to_string())
                     .unwrap_or_default(),
             ));
@@ -278,7 +325,7 @@ unsafe fn caret_via_uia() -> Option<(i32, i32, i32)> {
         // 직접 물어 실제로 키보드 포커스가 없으면 숨긴다. 이 속성을 제대로
         // 답하지 않는 요소는 판단 불가로 보고 종전대로 표시한다.
         if !element
-            .CurrentHasKeyboardFocus()
+            .CachedHasKeyboardFocus()
             .map(|has| has.as_bool())
             .unwrap_or(true)
         {
@@ -287,7 +334,7 @@ unsafe fn caret_via_uia() -> Option<(i32, i32, i32)> {
         // 편집 가능한 텍스트 필드에서만 배지를 띄운다. 편집 컨트롤(Edit)이나
         // 리치 편집기(Document)만 허용 — 일반 웹 페이지의 단순 텍스트 선택에서
         // 배지가 뜨는 오탐을 줄인다.
-        let ctype = element.CurrentControlType().ok()?;
+        let ctype = element.CachedControlType().ok()?;
         if ctype != UIA_EditControlTypeId && ctype != UIA_DocumentControlTypeId {
             crate::debug::log("UIA: 편집/문서 컨트롤이 아님 → 표시 안 함");
             return None;
@@ -296,26 +343,24 @@ unsafe fn caret_via_uia() -> Option<(i32, i32, i32)> {
         // 읽기 전용을 보고하면 숨긴다. 클릭이 편집 불가 영역으로 옮겨가면(예: 웹
         // 페이지의 읽기 전용 본문) 여기서 걸러진다. ValuePattern 미지원 요소(일부
         // 리치 편집기)는 편집 가능으로 간주해 통과시킨다.
-        if !element.CurrentIsEnabled().ok()?.as_bool() {
+        if !element.CachedIsEnabled().ok()?.as_bool() {
             return None;
         }
-        if let Ok(unknown) = element.GetCurrentPattern(UIA_ValuePatternId) {
-            if let Ok(value) = unknown.cast::<IUIAutomationValuePattern>() {
-                if value
-                    .CurrentIsReadOnly()
-                    .map(|b| b.as_bool())
-                    .unwrap_or(false)
-                {
-                    return None;
-                }
+        if let Ok(value) =
+            element.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        {
+            if value
+                .CachedIsReadOnly()
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                return None;
             }
         }
-        // 텍스트 패턴 미지원이면 GetCurrentPattern이 널 → from_abi가 Err 처리.
-        let pattern: IUIAutomationTextPattern = element
-            .GetCurrentPattern(UIA_TextPatternId)
-            .ok()?
-            .cast()
-            .ok()?;
+        // 텍스트 패턴 미지원이면 캐시된 패턴이 널 → from_abi가 Err 처리.
+        let pattern: IUIAutomationTextPattern =
+            element.GetCachedPatternAs(UIA_TextPatternId).ok()?;
+        // 선택 영역·사각형은 캐시할 수 없는 메서드 호출이라 여기서부터는 실시간.
         let selection = pattern.GetSelection().ok()?;
         if selection.Length().ok()? < 1 {
             crate::debug::log("UIA: 선택 영역 없음 → 표시 안 함");
