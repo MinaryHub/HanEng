@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-26
+
 ### Fixed
 - Windows: **SciTE 등 Scintilla 기반 편집기에서 배지가 안 뜨던 문제** —
   포커스 창 클래스가 `Scintilla`이면 `SCI_GETCURRENTPOS` /
