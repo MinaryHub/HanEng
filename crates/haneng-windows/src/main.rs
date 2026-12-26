@@ -14,6 +14,8 @@
 // 릴리스 빌드는 콘솔 없이 트레이 상주만 한다.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+mod caret_state;
 #[cfg(windows)]
 mod debug;
 #[cfg(windows)]

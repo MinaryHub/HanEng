@@ -4,24 +4,71 @@
 //! 보내 한글 모드 여부를 읽는다. 한글 IME가 없는 환경에서는 None.
 
 use std::mem::{size_of, zeroed};
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCaretBlinkTime, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW,
-    GetWindowThreadProcessId, SendMessageTimeoutW, ES_READONLY, GUITHREADINFO, GUI_CARETBLINKING,
-    GWL_STYLE, SMTO_ABORTIFHUNG, WM_IME_CONTROL,
+    GetCaretBlinkTime, GetClassNameW, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowLongW, GetWindowThreadProcessId, SendMessageTimeoutW, ES_READONLY, GUITHREADINFO,
+    GUI_CARETBLINKING, GWL_STYLE, SMTO_ABORTIFHUNG, WM_IME_CONTROL,
 };
 
 /// IME 열림 상태(한글 IME에서 = 한글 모드 여부).
 const IMC_GETOPENSTATUS: usize = 0x0005;
 
-/// 포커스 컨트롤의 IME 열림 상태를 질의한다. `None` = 응답 없음
-/// (IME 창이 없거나 타임아웃) — 호출자는 마지막으로 알아낸 값으로 폴백한다.
-///
+/// Scintilla Win32 메시지 상수 (Scintilla.h).
+const SCI_GETCURRENTPOS: u32 = 2008;
+const SCI_GETREADONLY: u32 = 2140;
+const SCI_POINTXFROMPOSITION: u32 = 2164;
+const SCI_POINTYFROMPOSITION: u32 = 2165;
+const SCI_LINEFROMPOSITION: u32 = 2166;
+const SCI_TEXTHEIGHT: u32 = 2279;
+const SCI_GETFOCUS: u32 = 2381;
+
 /// SendMessageW 대신 타임아웃 버전을 쓴다: 대상 프로세스가 멈춰 있으면
 /// 배지 갱신(메시지 루프)까지 함께 멈추기 때문.
+unsafe fn send_timeout(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<usize> {
+    let mut result: usize = 0;
+    let ok = SendMessageTimeoutW(hwnd, msg, wparam, lparam, SMTO_ABORTIFHUNG, 50, &mut result);
+    if ok == 0 {
+        None
+    } else {
+        Some(result)
+    }
+}
+
+/// 창의 클래스 이름(입력 내용과 무관 — 진단 로그 및 컨트롤 판별용).
+unsafe fn window_class_name(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// 포그라운드 창 스레드의 GUI 상태 정보.
+unsafe fn foreground_gui_info() -> Option<GUITHREADINFO> {
+    let foreground = GetForegroundWindow();
+    if foreground.is_null() {
+        return None;
+    }
+    let thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+    let mut info: GUITHREADINFO = zeroed();
+    info.cbSize = size_of::<GUITHREADINFO>() as u32;
+    if GetGUIThreadInfo(thread, &mut info) == 0 {
+        None
+    } else {
+        Some(info)
+    }
+}
+
+/// 포커스 컨트롤의 IME 열림 상태를 질의한다. `None` = 응답 없음
+/// (IME 창이 없거나 타임아웃) — 호출자는 마지막으로 알아낸 값으로 폴백한다.
 pub fn query_korean_mode() -> Option<bool> {
     unsafe {
         let foreground = GetForegroundWindow();
@@ -39,43 +86,140 @@ pub fn query_korean_mode() -> Option<bool> {
         };
         let ime = ImmGetDefaultIMEWnd(target);
         if ime.is_null() {
+            if crate::debug::enabled() {
+                crate::debug::log("IME 질의 실패(기본 IME 창 없음)");
+            }
             return None;
         }
-        let mut result: usize = 0;
-        let ok = SendMessageTimeoutW(
-            ime,
-            WM_IME_CONTROL,
-            IMC_GETOPENSTATUS,
-            0,
-            SMTO_ABORTIFHUNG,
-            50,
-            &mut result,
-        );
-        if ok == 0 {
+        let Some(result) = send_timeout(ime, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0) else {
+            if crate::debug::enabled() {
+                crate::debug::log("IME 질의 실패(타임아웃/권한 차단)");
+            }
             return None;
-        }
+        };
         Some(result != 0)
     }
+}
+
+enum ScintillaCaret {
+    NotScintilla,
+    Hide,
+    Unavailable,
+    Show((i32, i32, i32)),
+}
+
+/// Scintilla(SciTE, Notepad++ 등) 컨트롤에 직접 카렛 좌표를 질의한다.
+/// DirectWrite(`technology=1`) 모드에서는 Scintilla가 `ShowCaret()`을 생략하고
+/// UI Automation(`TextPattern`)도 구현하지 않으므로 이 경로가 가장 정확하다.
+/// 메시지 전송이 실패하면(예: 관리자 권한 차이로 UIPI 차단) `Unavailable`을
+/// 돌려줘 기존 Win32 카렛 경로로 폴백하게 한다.
+unsafe fn caret_via_scintilla(hwnd_focus: HWND) -> ScintillaCaret {
+    if hwnd_focus.is_null() {
+        return ScintillaCaret::NotScintilla;
+    }
+    let class = window_class_name(hwnd_focus);
+    if !crate::caret_state::is_scintilla_class(&class) {
+        return ScintillaCaret::NotScintilla;
+    }
+    reset_caret_blink();
+    if IsWindowEnabled(hwnd_focus) == 0 {
+        crate::debug::log("Scintilla: 비활성 컨트롤 → 표시 안 함");
+        return ScintillaCaret::Hide;
+    }
+    let Some(focus) = send_timeout(hwnd_focus, SCI_GETFOCUS, 0, 0) else {
+        crate::debug::log("Scintilla: SCI_GETFOCUS 응답 없음(타임아웃/UIPI) → win32 폴백");
+        return ScintillaCaret::Unavailable;
+    };
+    if focus == 0 {
+        crate::debug::log("Scintilla: 포커스 없음(SCI_GETFOCUS=0) → 표시 안 함");
+        return ScintillaCaret::Hide;
+    }
+    if let Some(readonly) = send_timeout(hwnd_focus, SCI_GETREADONLY, 0, 0) {
+        if readonly != 0 {
+            crate::debug::log("Scintilla: 읽기 전용 문서 → 표시 안 함");
+            return ScintillaCaret::Hide;
+        }
+    }
+    let Some(pos) = send_timeout(hwnd_focus, SCI_GETCURRENTPOS, 0, 0) else {
+        crate::debug::log("Scintilla: SCI_GETCURRENTPOS 응답 없음 → win32 폴백");
+        return ScintillaCaret::Unavailable;
+    };
+    let Some(x) = send_timeout(hwnd_focus, SCI_POINTXFROMPOSITION, 0, pos as isize) else {
+        crate::debug::log("Scintilla: SCI_POINTXFROMPOSITION 응답 없음 → win32 폴백");
+        return ScintillaCaret::Unavailable;
+    };
+    let Some(y) = send_timeout(hwnd_focus, SCI_POINTYFROMPOSITION, 0, pos as isize) else {
+        crate::debug::log("Scintilla: SCI_POINTYFROMPOSITION 응답 없음 → win32 폴백");
+        return ScintillaCaret::Unavailable;
+    };
+    let Some(line) = send_timeout(hwnd_focus, SCI_LINEFROMPOSITION, pos, 0) else {
+        crate::debug::log("Scintilla: SCI_LINEFROMPOSITION 응답 없음 → win32 폴백");
+        return ScintillaCaret::Unavailable;
+    };
+    let Some(height) = send_timeout(hwnd_focus, SCI_TEXTHEIGHT, line, 0) else {
+        crate::debug::log("Scintilla: SCI_TEXTHEIGHT 응답 없음 → win32 폴백");
+        return ScintillaCaret::Unavailable;
+    };
+    let cx = x as isize as i32;
+    let cy = y as isize as i32;
+    let h = (height as isize as i32).max(1);
+    let mut client: RECT = zeroed();
+    if GetClientRect(hwnd_focus, &mut client) != 0
+        && (cx < client.left || cx > client.right || cy + h <= client.top || cy >= client.bottom)
+    {
+        crate::debug::log("Scintilla: 카렛이 뷰포트 밖 → 표시 안 함");
+        return ScintillaCaret::Hide;
+    }
+    let mut top_left = POINT { x: cx, y: cy };
+    let mut bottom = POINT { x: cx, y: cy + h };
+    if ClientToScreen(hwnd_focus, &mut top_left) == 0
+        || ClientToScreen(hwnd_focus, &mut bottom) == 0
+    {
+        return ScintillaCaret::Unavailable;
+    }
+    ScintillaCaret::Show((top_left.x, top_left.y, bottom.y))
 }
 
 /// 포커스 창의 텍스트 카렛(입력 커서) 위치를 화면 좌표 `(left, top, bottom)`로
 /// 돌려준다. `None` = 유효한 카렛 없음(배지를 숨기는 근거).
 ///
-/// 1) 표준 Win32 카렛(`GUITHREADINFO.rcCaret`)을 먼저 읽고 —
+/// 1) 포커스 창이 Scintilla(SciTE 등)면 Scintilla 메시지로 직접 조회한다.
+/// 2) 표준 Win32 카렛(`GUITHREADINFO.rcCaret`)을 읽고 —
 ///    메모장·Win32/WinForms 대화상자 등에서 가장 빠르고 정확하다.
-/// 2) 그게 없으면(크롬·Electron·일부 UWP는 자체 카렛을 그려 `hwndCaret`이
+/// 3) 그게 없으면(크롬·Electron·일부 UWP는 자체 카렛을 그려 `hwndCaret`이
 ///    비어 있다) UI Automation TextPattern의 선택 영역 사각형으로 폴백한다.
 pub fn caret_screen_rect() -> Option<(i32, i32, i32)> {
     // 진단 문자열은 로그가 켜져 있을 때만 만든다(폴링마다 할당하지 않게).
     let debug = crate::debug::enabled();
-    if let Some(rect) = caret_via_win32() {
-        if debug {
-            crate::debug::log(&format!(
-                "표시(win32 카렛): x={} top={} bottom={}",
-                rect.0, rect.1, rect.2
-            ));
+    match unsafe { foreground_gui_info() } {
+        Some(info) => {
+            match unsafe { caret_via_scintilla(info.hwndFocus) } {
+                ScintillaCaret::Show(rect) => {
+                    if debug {
+                        crate::debug::log(&format!(
+                            "표시(Scintilla): x={} top={} bottom={}",
+                            rect.0, rect.1, rect.2
+                        ));
+                    }
+                    return Some(rect);
+                }
+                ScintillaCaret::Hide => return None,
+                ScintillaCaret::NotScintilla | ScintillaCaret::Unavailable => {}
+            }
+            if let Some(rect) = caret_via_win32(&info) {
+                if debug {
+                    crate::debug::log(&format!(
+                        "표시(win32 카렛): x={} top={} bottom={}",
+                        rect.0, rect.1, rect.2
+                    ));
+                }
+                return Some(rect);
+            }
         }
-        return Some(rect);
+        None => {
+            reset_caret_blink();
+            crate::debug::log("win32 카렛 없음(GUI 정보 없음) → UIA 폴백 시도");
+        }
     }
     let rect = unsafe { caret_via_uia() };
     if debug {
@@ -91,39 +235,65 @@ pub fn caret_screen_rect() -> Option<(i32, i32, i32)> {
 }
 
 /// 표준 Win32 카렛(`GUITHREADINFO.rcCaret`) → 화면 좌표.
-fn caret_via_win32() -> Option<(i32, i32, i32)> {
+fn caret_via_win32(info: &GUITHREADINFO) -> Option<(i32, i32, i32)> {
     unsafe {
-        let foreground = GetForegroundWindow();
-        if foreground.is_null() {
-            return None;
-        }
-        let thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
-        let mut info: GUITHREADINFO = zeroed();
-        info.cbSize = size_of::<GUITHREADINFO>() as u32;
-        if GetGUIThreadInfo(thread, &mut info) == 0 || info.hwndCaret.is_null() {
-            crate::debug::log("win32 카렛 없음(hwndCaret=null) → UIA 폴백 시도");
-            return None;
-        }
-        // 편집이 끝나도 카렛이 남아 있는 앱(파워포인트 글상자 바깥 클릭 등)에서
-        // 배지가 붙박이가 되는 것을 막는다 — 아래 참고.
-        let blinking = info.flags & GUI_CARETBLINKING != 0;
-        if !caret_alive(info.hwndCaret as usize, blinking) {
-            crate::debug::log("win32 카렛이 숨겨짐(깜박임 멈춤) → 표시 안 함");
-            return None;
-        }
-        // 입력 불가한 컨트롤엔 표시하지 않는다: 비활성(disabled)이거나 읽기 전용
-        // (ES_READONLY)이면 숨긴다. 카렛을 소유한 창은 거의 항상 Edit/RichEdit라
-        // 이 스타일 비트로 읽기 전용을 판별할 수 있다.
-        if IsWindowEnabled(info.hwndCaret) == 0
-            || GetWindowLongW(info.hwndCaret, GWL_STYLE) & ES_READONLY != 0
-        {
-            crate::debug::log("win32 카렛: 비활성/읽기 전용 컨트롤 → 표시 안 함");
+        if info.hwndCaret.is_null() {
+            reset_caret_blink();
+            if crate::debug::enabled() {
+                let class = window_class_name(info.hwndFocus);
+                crate::debug::log(&format!(
+                    "win32 카렛 없음(hwndCaret=null, focus_class={class}) → UIA 폴백 시도"
+                ));
+            }
             return None;
         }
         let r = info.rcCaret;
+        // 편집이 끝나도 카렛이 남아 있는 앱(파워포인트 글상자 바깥 클릭 등)에서
+        // 배지가 붙박이가 되는 것을 막는다 — caret_state.rs 참고.
+        let blinking = info.flags & GUI_CARETBLINKING != 0;
+        if !caret_alive(
+            info.hwndCaret as usize,
+            blinking,
+            (r.left, r.top, r.right, r.bottom),
+        ) {
+            if crate::debug::enabled() {
+                let class = window_class_name(info.hwndCaret);
+                crate::debug::log(&format!(
+                    "win32 카렛이 숨겨짐(깜박임 멈춤, class={class}) → 표시 안 함"
+                ));
+            }
+            return None;
+        }
+        // 입력 불가한 컨트롤엔 표시하지 않는다: 비활성(disabled)이거나, Edit/RichEdit
+        // 컨트롤에 ES_READONLY가 켜져 있으면 숨긴다. ES_READONLY(0x0800)는 Edit 계열
+        // 전용 스타일 비트이므로 다른 클래스에 적용하면 오탐이 날 수 있다.
+        if IsWindowEnabled(info.hwndCaret) == 0 {
+            if crate::debug::enabled() {
+                let class = window_class_name(info.hwndCaret);
+                crate::debug::log(&format!(
+                    "win32 카렛: 비활성 컨트롤(class={class}) → 표시 안 함"
+                ));
+            }
+            return None;
+        }
+        let caret_class = window_class_name(info.hwndCaret);
+        if crate::caret_state::is_edit_class(&caret_class)
+            && GetWindowLongW(info.hwndCaret, GWL_STYLE) & ES_READONLY != 0
+        {
+            if crate::debug::enabled() {
+                crate::debug::log(&format!(
+                    "win32 카렛: 읽기 전용 컨트롤(class={caret_class}) → 표시 안 함"
+                ));
+            }
+            return None;
+        }
         // 높이 0이면 실제 카렛이 아니다 (질의 실패·스텁 값).
         if r.bottom <= r.top {
-            crate::debug::log("win32 카렛: 높이 0(유효하지 않은 rcCaret) → 표시 안 함");
+            if crate::debug::enabled() {
+                crate::debug::log(&format!(
+                    "win32 카렛: 높이 0(유효하지 않은 rcCaret, class={caret_class}) → 표시 안 함"
+                ));
+            }
             return None;
         }
         // rcCaret은 hwndCaret 클라이언트 좌표 → 화면 좌표로 변환.
@@ -144,19 +314,10 @@ fn caret_via_win32() -> Option<(i32, i32, i32)> {
     }
 }
 
-/// 카렛이 아직 살아 있는지 판단하려고 깜박임을 관찰한 상태.
-struct CaretBlink {
-    /// 관찰 중인 `hwndCaret`.
-    hwnd: usize,
-    /// 마지막으로 "깜박임 켜짐"을 본 시각. `None`이면 이 창에서 깜박임을
-    /// 한 번도 못 본 것 — 판단 근거가 없다는 뜻이다.
-    last_on: Option<std::time::Instant>,
-}
-
 thread_local! {
     /// 폴링 타이머 스레드 전용 — 카렛 깜박임 관찰 상태.
-    static CARET_BLINK: RefCell<CaretBlink> = const {
-        RefCell::new(CaretBlink { hwnd: 0, last_on: None })
+    static CARET_BLINK: RefCell<crate::caret_state::CaretBlink> = const {
+        RefCell::new(crate::caret_state::CaretBlink::new())
     };
 }
 
@@ -172,36 +333,16 @@ fn blink_grace() -> std::time::Duration {
     }
 }
 
+/// 포그라운드/카렛 창을 떠났을 때 관찰 상태를 초기화한다.
+fn reset_caret_blink() {
+    CARET_BLINK.with(|cell| cell.borrow_mut().reset());
+}
+
 /// 카렛이 지금도 살아 있는가(= 배지를 계속 띄워도 되는가).
-///
-/// 편집을 끝낼 때 `DestroyCaret` 없이 `HideCaret`만 하는 앱이 있다. 그러면
-/// `hwndCaret`과 `rcCaret`이 그대로 남아, 글상자 바깥을 클릭해 입력이
-/// 불가능해져도 배지가 직전 위치에 붙박이로 남는다(파워포인트에서 보고됨).
-/// 숨겨진 카렛은 깜박임 비트(`GUI_CARETBLINKING`)가 서지 않으므로, 그 비트가
-/// 유예 시간 넘게 꺼져 있으면 사라진 것으로 본다.
-///
-/// 깜박임 비트는 주기마다 켜졌다 꺼지므로 곧바로 판단하지 않고,
-/// **그 창에서 깜박임을 본 적이 있을 때만** 근거로 쓴다 — IME 위치용으로
-/// 늘 숨긴 더미 카렛을 만드는 앱에서 배지가 사라지지 않게 하기 위함이다.
-fn caret_alive(hwnd: usize, blinking: bool) -> bool {
-    CARET_BLINK.with(|cell| {
-        let mut state = cell.borrow_mut();
-        if state.hwnd != hwnd {
-            *state = CaretBlink {
-                hwnd,
-                last_on: None,
-            };
-        }
-        if blinking {
-            state.last_on = Some(std::time::Instant::now());
-            return true;
-        }
-        match state.last_on {
-            Some(last) => last.elapsed() < blink_grace(),
-            // 깜박인 적 없는 카렛은 판단 불가 → 종전대로 표시.
-            None => true,
-        }
-    })
+fn caret_alive(hwnd: usize, blinking: bool, rect: (i32, i32, i32, i32)) -> bool {
+    let grace = blink_grace();
+    let now = std::time::Instant::now();
+    CARET_BLINK.with(|cell| cell.borrow_mut().update(hwnd, blinking, rect, now, grace))
 }
 
 use std::cell::RefCell;

@@ -5,6 +5,24 @@
 
 ## [Unreleased]
 
+### Fixed
+- Windows: **SciTE 등 Scintilla 기반 편집기에서 배지가 안 뜨던 문제** —
+  포커스 창 클래스가 `Scintilla`이면 `SCI_GETCURRENTPOS` /
+  `SCI_POINTXFROMPOSITION` / `SCI_POINTYFROMPOSITION` / `SCI_LINEFROMPOSITION` /
+  `SCI_TEXTHEIGHT` 메시지로 카렛 위치를 직접 조회한다(`technology=1` DirectWrite
+  모드에서는 Scintilla가 `ShowCaret()`을 생략하고 UIA도 미지원). 읽기 전용·비포커스·
+  뷰포트 밖 카렛은 숨기며, 메시지 전송 실패(UIPI 등) 시 기존 Win32 카렛 경로로
+  폴백한다.
+- Windows: **카렛 깜박임 추적(`caret_alive`)이 숨김 상태에 고착되던 문제** —
+  포그라운드 정보 없음·`hwndCaret=null` 시 상태를 초기화해 다른 앱을 다녀온 뒤
+  이전 창의 만료 기록이 남지 않도록 했고, 깜박임이 멈춘 뒤에도 `rcCaret`이 이동·
+  리사이즈되면(예: `technology=0` → `1` 전환) 살아 있는 것으로 회복한다.
+- Windows: `ES_READONLY` 스타일 비트(`0x0800`) 검사를 Edit/RichEdit 계열 클래스로만
+  제한해 비-Edit 컨트롤에서의 오탐을 방지했다.
+- Windows: 진단 로그(`debug_log = on`)에 숨김/폴백 시의 창 클래스 이름과
+  `query_korean_mode()` 실패 이유(기본 IME 창 없음, 타임아웃/권한 차단)를 추가했다
+  (창 제목·입력 내용은 기록하지 않음).
+
 ## [0.9.2] - 2026-11-27
 
 ### Fixed
